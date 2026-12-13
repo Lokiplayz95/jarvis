@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" data-accent="arctic">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#060913">
+  <meta name="color-scheme" content="dark">
+  <title>JARVIS</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body data-state="idle">
+  <div class="app">
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1>J.A.R.V.I.S</h1>
+      </div>
+      <button class="status-chip" id="statusChip" type="button" title="Tap to re-check backend">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="statusText">Starting…</span>
+      </button>
+      <button class="icon-btn" id="settingsBtn" type="button" aria-label="Open settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 13.5c.1-.5.1-1 .1-1.5s0-1-.1-1.5l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.5A7.6 7.6 0 0 0 7 6.5l-2.4-1-2 3.4 2 1.6c-.1.5-.1 1-.1 1.5s0 1 .1 1.5l-2 1.6 2 3.4 2.4-1a7.6 7.6 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a7.6 7.6 0 0 0 2.6-1.5l2.4 1 2-3.4-2-1.6Z"/></svg>
+      </button>
+    </header>
+
+    <main class="main">
+      <section class="stage" aria-label="JARVIS core">
+        <canvas id="coreCanvas"></canvas>
+        <div class="stage-label" id="stateLabel">Standing by</div>
+      </section>
+
+      <section class="conversation" id="conversation" aria-live="polite" aria-label="Conversation">
+        <div class="empty-state" id="emptyState">
+          <h2>Milestone 1: Interface</h2>
+          <p>What works right now:</p>
+          <ul>
+            <li>Tap the mic and speak; your wo
