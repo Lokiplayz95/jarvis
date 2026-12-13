@@ -1,0 +1,475 @@
+/* JARVIS app controller (Milestone 1)
+   Wires the interface to storage, voice and the visualizer.
+   There is no AI brain yet: the app says so plainly instead of faking replies. */
+(function () {
+  'use strict';
+
+  var VERSION = '0.1.0 (Milestone 1)';
+  var Store = window.JarvisStore;
+  var Voice = window.JarvisVoice;
+  var $ = function (sel) { return document.querySelector(sel); };
+
+  var els = {
+    conversation: $('#conversation'),
+    emptyState: $('#emptyState'),
+    stateLabel: $('#stateLabel'),
+    form: $('#composerForm'),
+    input: $('#messageInput'),
+    micBtn: $('#micBtn'),
+    interim: $('#interim'),
+    toast: $('#toast'),
+    statusChip: $('#statusChip'),
+    statusText: $('#statusText'),
+    settingsBtn: $('#settingsBtn'),
+    closeSettings: $('#closeSettings'),
+    sheet: $('#settingsSheet'),
+    scrim: $('#scrim'),
+    voiceSelect: $('#voiceSelect'),
+    rateRange: $('#rateRange'),
+    rateOut: $('#rateOut'),
+    pitchRange: $('#pitchRange'),
+    pitchOut: $('#pitchOut'),
+    testVoiceBtn: $('#testVoiceBtn'),
+    recLang: $('#recLang'),
+    autoSend: $('#autoSend'),
+    liveWave: $('#liveWave'),
+    reduceMotion: $('#reduceMotion'),
+    swatches: $('#accentSwatches'),
+    exportBtn: $('#exportBtn'),
+    clearBtn: $('#clearBtn'),
+    resetBtn: $('#resetBtn'),
+    capsList: $('#capsList'),
+    installBtn: $('#installBtn'),
+    versionText: $('#versionText')
+  };
+
+  var viz = new window.CoreVisualizer($('#coreCanvas'));
+  var mode = 'idle';
+  var backendState = 'checking';
+  var deferredInstall = null;
+  var meter = null;
+  var toastTimer = null;
+  var sheetOpen = false;
+
+  /* ---------- helpers ---------- */
+  var STATE_LABELS = {
+    idle: 'Standing by',
+    listening: 'Listening…',
+    thinking: 'Processing…',
+    speaking: 'Speaking…'
+  };
+
+  function setMode(m) {
+    mode = m;
+    document.body.dataset.state = m;
+    viz.setState(m);
+    els.stateLabel.textContent = STATE_LABELS[m] || '';
+    var listening = m === 'listening';
+    els.micBtn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+    els.micBtn.setAttribute('aria-label', listening ? 'Stop voice input' : 'Start voice input');
+  }
+
+  function toast(msg, ms) {
+    els.toast.textContent = msg;
+    els.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { els.toast.hidden = true; }, ms || 3800);
+  }
+
+  function formatTime(ts) {
+    try { return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+    catch (e) { return ''; }
+  }
+
+  /* ---------- conversation ---------- */
+  var ROLE_NAME = { user: 'You', assistant: 'JARVIS', system: 'System' };
+
+  function renderMessage(msg) {
+    var wrap = document.createElement('div');
+    wrap.className = 'msg ' + msg.role;
+    var bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = msg.text;
+    wrap.appendChild(bubble);
+    if (msg.role !== 'system') {
+      var meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = ROLE_NAME[msg.role] + ' · ' + formatTime(msg.ts);
+      wrap.appendChild(meta);
+    }
+    return wrap;
+  }
+
+  function scrollToEnd() {
+    els.conversation.scrollTop = els.conversation.scrollHeight;
+  }
+
+  function updateEmptyState() {
+    els.emptyState.hidden = els.conversation.querySelectorAll('.msg').length > 0;
+  }
+
+  function appendMessage(msg) {
+    els.conversation.appendChild(renderMessage(msg));
+    updateEmptyState();
+    scrollToEnd();
+  }
+
+  function renderAll() {
+    els.conversation.querySelectorAll('.msg').forEach(function (n) { n.remove(); });
+    Store.messages.forEach(function (m) { els.conversation.appendChild(renderMessage(m)); });
+    updateEmptyState();
+    scrollToEnd();
+  }
+
+  function sendUserMessage(text) {
+    text = (text || '').trim();
+    if (!text) return;
+    var msg = Store.addMessage('user', text);
+    appendMessage(msg);
+    els.input.value = '';
+    // Transient notice (not saved to history): there is no AI brain yet.
+    appendMessage({
+      role: 'system',
+      text: 'No AI brain is connected yet, so JARVIS cannot answer. It arrives in Milestone 2. Your message was saved on this device.',
+      ts: Date.now()
+    });
+  }
+
+  /* ---------- voice input ---------- */
+  var ERROR_TEXT = {
+    'not-allowed': 'Microphone access was blocked. Allow it for this site in Chrome (lock icon next to the address, then Permissions).',
+    'service-not-allowed': 'Speech recognition is not allowed in this browser or app.',
+    'audio-capture': 'No microphone was found, or another app is using it. If "Live microphone waveform" is on, turn it off and try again.',
+    'network': 'Speech recognition needs an internet connection.',
+    'language-not-supported': 'That language is not supported for voice input on this phone.',
+    'no-speech': 'I did not hear anything. Tap the mic and try again.'
+  };
+
+  var voiceInput = new Voice.VoiceInput({
+    onStart: function () {
+      Voice.Out.cancel();
+      setMode('listening');
+      els.interim.hidden = false;
+      els.interim.textContent = 'Listening…';
+      if (Store.settings.liveWave) startMeter();
+    },
+    onInterim: function (text) {
+      if (text) els.interim.textContent = text;
+    },
+    onEnd: function (text, err) {
+      stopMeter();
+      els.interim.hidden = true;
+      els.interim.textContent = '';
+      setMode('idle');
+      if (err && err !== 'aborted') {
+        toast(ERROR_TEXT[err] || ('Voice input error: ' + err));
+        return;
+      }
+      if (!text) return;
+      if (Store.settings.autoSend) {
+        sendUserMessage(text);
+      } else {
+        els.input.value = text;
+        els.input.focus();
+      }
+    }
+  });
+
+  function startMeter() {
+    meter = new Voice.MicLevel();
+    meter.start().then(function () {
+      (function tick() {
+        if (!meter || !meter.active) return;
+        var r = meter.read();
+        viz.setSpectrum(r.spectrum);
+        viz.setLevel(r.level);
+        requestAnimationFrame(tick);
+      })();
+    }).catch(function () {
+      meter = null;
+      toast('Live waveform could not start on this phone. Voice input still works.');
+    });
+  }
+
+  function stopMeter() {
+    if (meter) { meter.stop(); meter = null; }
+    viz.setSpectrum(null);
+    viz.setLevel(0);
+  }
+
+  function toggleMic() {
+    if (!Voice.inputSupported) {
+      toast('Voice input is not supported in this browser. Use Chrome on Android.');
+      return;
+    }
+    if (!Voice.secure) {
+      toast('Voice input needs a secure (HTTPS) page.');
+      return;
+    }
+    if (voiceInput.active || voiceInput.rec) { voiceInput.stop(); return; }
+    try {
+      voiceInput.start(Store.settings.recLang);
+    } catch (e) {
+      toast('Could not start the microphone.');
+    }
+  }
+
+  /* ---------- settings: sheet ---------- */
+  function openSheet() {
+    if (sheetOpen) return;
+    sheetOpen = true;
+    renderCaps();
+    els.scrim.hidden = false;
+    els.sheet.classList.add('open');
+    els.sheet.setAttribute('aria-hidden', 'false');
+    try { history.pushState({ jarvisSheet: true }, ''); } catch (e) { /* ignore */ }
+    els.closeSettings.focus();
+  }
+
+  function hideSheet() {
+    sheetOpen = false;
+    els.scrim.hidden = true;
+    els.sheet.classList.remove('open');
+    els.sheet.setAttribute('aria-hidden', 'true');
+    els.settingsBtn.focus();
+  }
+
+  function closeSheet() {
+    if (!sheetOpen) return;
+    if (history.state && history.state.jarvisSheet) history.back();
+    else hideSheet();
+  }
+
+  window.addEventListener('popstate', function () { if (sheetOpen) hideSheet(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeSheet(); });
+
+  /* ---------- settings: controls ---------- */
+  function applyAppearance() {
+    document.documentElement.dataset.accent = Store.settings.accent;
+    document.documentElement.classList.toggle('reduce-motion', !!Store.settings.reduceMotion);
+    var reduced = !!Store.settings.reduceMotion ||
+      (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    viz.setReduced(reduced);
+    viz.refreshColors();
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', '#060913');
+    els.swatches.querySelectorAll('.swatch').forEach(function (b) {
+      b.setAttribute('aria-checked', b.dataset.accent === Store.settings.accent ? 'true' : 'false');
+    });
+  }
+
+  function syncControls() {
+    var s = Store.settings;
+    els.rateRange.value = s.rate;
+    els.rateOut.textContent = Number(s.rate).toFixed(2) + '×';
+    els.pitchRange.value = s.pitch;
+    els.pitchOut.textContent = Number(s.pitch).toFixed(2);
+    els.recLang.value = s.recLang;
+    els.autoSend.checked = !!s.autoSend;
+    els.liveWave.checked = !!s.liveWave;
+    els.reduceMotion.checked = !!s.reduceMotion;
+    applyAppearance();
+    populateVoices();
+  }
+
+  function populateVoices() {
+    var voices = Voice.Out.voices || [];
+    var sel = els.voiceSelect;
+    sel.innerHTML = '';
+    if (!Voice.outputSupported) {
+      sel.add(new Option('Not supported in this browser', ''));
+      sel.disabled = true;
+      els.testVoiceBtn.disabled = true;
+      return;
+    }
+    sel.add(new Option('Phone default', ''));
+    voices
+      .slice()
+      .sort(function (a, b) { return a.lang.localeCompare(b.lang) || a.name.localeCompare(b.name); })
+      .forEach(function (v) {
+        sel.add(new Option(v.name + ' (' + v.lang + ')', v.voiceURI));
+      });
+    sel.value = Store.settings.voiceURI || '';
+    if (sel.value !== (Store.settings.voiceURI || '')) sel.value = '';
+  }
+
+  els.voiceSelect.addEventListener('change', function () { Store.set('voiceURI', els.voiceSelect.value); });
+  els.rateRange.addEventListener('input', function () {
+    Store.set('rate', parseFloat(els.rateRange.value));
+    els.rateOut.textContent = parseFloat(els.rateRange.value).toFixed(2) + '×';
+  });
+  els.pitchRange.addEventListener('input', function () {
+    Store.set('pitch', parseFloat(els.pitchRange.value));
+    els.pitchOut.textContent = parseFloat(els.pitchRange.value).toFixed(2);
+  });
+  els.recLang.addEventListener('change', function () { Store.set('recLang', els.recLang.value); });
+  els.autoSend.addEventListener('change', function () { Store.set('autoSend', els.autoSend.checked); });
+  els.liveWave.addEventListener('change', function () { Store.set('liveWave', els.liveWave.checked); });
+  els.reduceMotion.addEventListener('change', function () {
+    Store.set('reduceMotion', els.reduceMotion.checked);
+    applyAppearance();
+  });
+  els.swatches.addEventListener('click', function (e) {
+    var b = e.target.closest('.swatch');
+    if (!b) return;
+    Store.set('accent', b.dataset.accent);
+    applyAppearance();
+  });
+
+  els.testVoiceBtn.addEventListener('click', function () {
+    if (Voice.Out.speaking) {
+      Voice.Out.cancel();
+      els.testVoiceBtn.textContent = 'Test voice';
+      setMode('idle');
+      return;
+    }
+    if (voiceInput.active) voiceInput.stop();
+    Voice.Out.speak('Voice systems online. This is how I will sound.', {
+      voiceURI: Store.settings.voiceURI,
+      rate: Store.settings.rate,
+      pitch: Store.settings.pitch,
+      onStart: function () {
+        setMode('speaking');
+        els.testVoiceBtn.textContent = 'Stop';
+      },
+      onEnd: function (err) {
+        setMode('idle');
+        els.testVoiceBtn.textContent = 'Test voice';
+        if (err && err !== 'canceled' && err !== 'interrupted') {
+          toast('Could not play the voice (' + err + '). Try another voice.');
+        }
+      }
+    });
+  });
+
+  els.exportBtn.addEventListener('click', function () {
+    if (!Store.messages.length) { toast('There is no chat to export yet.'); return; }
+    var blob = new Blob([Store.exportJSON()], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'jarvis-chat-' + new Date().toISOString().slice(0, 10) + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+  });
+
+  els.clearBtn.addEventListener('click', function () {
+    if (!Store.messages.length) { toast('The chat is already empty.'); return; }
+    if (window.confirm('Delete all messages stored on this device? This cannot be undone.')) {
+      Store.clearMessages();
+      renderAll();
+      toast('Chat cleared.');
+    }
+  });
+
+  els.resetBtn.addEventListener('click', function () {
+    if (window.confirm('Reset all settings to their defaults? Your chat is kept.')) {
+      Store.resetSettings();
+      syncControls();
+      toast('Settings reset.');
+    }
+  });
+
+  /* ---------- capabilities + backend status ---------- */
+  function capRow(label, ok, yes, no) {
+    var li = document.createElement('li');
+    var a = document.createElement('span');
+    a.textContent = label;
+    var b = document.createElement('span');
+    b.className = ok ? 'yes' : 'no';
+    b.textContent = ok ? yes : no;
+    li.appendChild(a);
+    li.appendChild(b);
+    return li;
+  }
+
+  function renderCaps() {
+    var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+      window.navigator.standalone === true;
+    els.capsList.innerHTML = '';
+    els.capsList.appendChild(capRow('Voice input', Voice.inputSupported, 'Supported', 'Not supported'));
+    els.capsList.appendChild(capRow('Voice output', Voice.outputSupported, 'Supported', 'Not supported'));
+    els.capsList.appendChild(capRow('Secure page (HTTPS)', Voice.secure, 'Yes', 'No'));
+    els.capsList.appendChild(capRow('Offline shell', 'serviceWorker' in navigator && Voice.secure, 'Available', 'Unavailable'));
+    els.capsList.appendChild(capRow('Running as installed app', standalone, 'Yes', 'No (browser tab)'));
+    els.capsList.appendChild(capRow('Backend', backendState === 'online', 'Online', backendState === 'checking' ? 'Checking…' : 'Standalone mode'));
+  }
+
+  function checkBackend() {
+    backendState = 'checking';
+    els.statusChip.dataset.s = 'checking';
+    els.statusText.textContent = 'Checking…';
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 4000);
+    fetch('api/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
+        if (!r.ok) throw new Error('bad status');
+        return r.json();
+      })
+      .then(function (data) {
+        if (!data || data.status !== 'ok') throw new Error('bad payload');
+        backendState = 'online';
+        els.statusChip.dataset.s = 'online';
+        els.statusText.textContent = 'Backend online';
+      })
+      .catch(function () {
+        backendState = 'standalone';
+        els.statusChip.dataset.s = 'standalone';
+        els.statusText.textContent = 'Standalone';
+      })
+      .then(function () {
+        clearTimeout(timer);
+        if (sheetOpen) renderCaps();
+      });
+  }
+
+  /* ---------- install prompt ---------- */
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();
+    deferredInstall = e;
+    els.installBtn.hidden = false;
+  });
+  els.installBtn.addEventListener('click', function () {
+    if (!deferredInstall) return;
+    deferredInstall.prompt();
+    deferredInstall.userChoice.then(function () {
+      deferredInstall = null;
+      els.installBtn.hidden = true;
+    });
+  });
+  window.addEventListener('appinstalled', function () {
+    els.installBtn.hidden = true;
+    toast('JARVIS installed.');
+  });
+
+  /* ---------- wiring ---------- */
+  els.form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    sendUserMessage(els.input.value);
+  });
+  els.micBtn.addEventListener('click', toggleMic);
+  els.settingsBtn.addEventListener('click', openSheet);
+  els.closeSettings.addEventListener('click', closeSheet);
+  els.scrim.addEventListener('click', closeSheet);
+  els.statusChip.addEventListener('click', checkBackend);
+
+  if (!Voice.inputSupported) els.micBtn.classList.add('unsupported');
+  els.versionText.textContent = 'JARVIS ' + VERSION;
+
+  /* ---------- start ---------- */
+  syncControls();
+  renderAll();
+  setMode('idle');
+  checkBackend();
+
+  Voice.Out.load().then(populateVoices);
+  Voice.Out.onVoicesChanged(populateVoices);
+
+  if ('serviceWorker' in navigator && Voice.secure) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('sw.js').catch(function () { /* offline shell is optional */ });
+    });
+  }
+})();
